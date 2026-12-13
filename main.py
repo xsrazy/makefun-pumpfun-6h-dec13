@@ -4,7 +4,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bot
 
-# QUIET EDGE 30 - QE26 BASE, LOWER PROBE FEE DRAG
+# QUIET EDGE 31 - LATER PROBE CONFIRMATION
 SOL = 1_000_000_000
 MAX_POSITIONS = 5
 MAX_ORDERS = 16
@@ -41,7 +41,7 @@ MAX_MOMENTUM = 0.1
 ALPHA_CONFIRM = 0.006
 
 # Probe filters: normal tier
-PROBE_MIN_AGE = 300
+PROBE_MIN_AGE = 450
 PROBE_MIN_RESERVE = 800_000_000
 PROBE_MIN_TRADES = 5
 PROBE_MIN_BUYERS = 3
