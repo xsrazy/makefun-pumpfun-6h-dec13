@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750/xsrazy/makefun-pumpfun-6h-dec13/rank.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750)
 [![reward](https://make.fun/badge/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750/xsrazy/makefun-pumpfun-6h-dec13/reward.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750)
 
-QUIET EDGE 21 ("Selective Alpha, Minimum Guardrail") is a deterministic Pump.fun paper trading bot. It scales the selective alpha sizing further on stronger confirmed momentum and sets the guardrail probe target to the minimum, while the 20-coin participation guardrail stays satisfied. Exits combine take-profit, trailing stop, stop-loss, flow-decay and time-stop rules. Identical event streams always produce identical orders.
+QUIET EDGE 22 ("Lower Probe Cost, Recover Guardrail") is a deterministic Pump.fun paper trading bot. It keeps the selective alpha sizing and lowers probe cost to the minimum qualifying size while restoring the guardrail probe target, keeping the 20-coin participation guardrail satisfied. Exits combine take-profit, trailing stop, stop-loss, flow-decay and time-stop rules. Identical event streams always produce identical orders.
 
 ## Run it
 
