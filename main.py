@@ -4,7 +4,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bot
 
-# QUIET EDGE 5 - QUALITY FIRST, GUARDRAIL PROTECTED
+# QUIET EDGE 6 - SELECTIVE 24
 SOL = 1_000_000_000
 MAX_POSITIONS = 5
 MAX_ORDERS = 16
@@ -12,8 +12,8 @@ MAX_ORDERS = 16
 # Sizing
 ALPHA_SIZE = 80_000_000
 ALPHA_MAX = 100_000_000
-PROBE_SIZE = 20_000_000
-PROBE_MIN = 15_000_000
+PROBE_SIZE = 12_500_000
+PROBE_MIN = 11_000_000
 RESERVE_BPS = 90
 CASH_BUFFER = 100_000_000
 
@@ -31,8 +31,8 @@ MIN_RESERVE = 2_000_000_000
 MAX_STALE = 1800
 MIN_TRADES = 10
 MIN_BUYERS = 6
-MIN_NET_SOL = 650_000_000
-MIN_BUY_RATIO = 0.72
+MIN_NET_SOL = 800_000_000
+MIN_BUY_RATIO = 0.75
 MIN_RECENT_RATIO = 0.6
 MAX_DOMINANCE = 0.3
 MAX_CREATOR_SHARE = 0.15
@@ -41,24 +41,25 @@ MAX_MOMENTUM = 0.15
 
 # Probe filters: normal tier
 PROBE_MIN_AGE = 120
-PROBE_MIN_RESERVE = 800_000_000
-PROBE_MIN_TRADES = 4
+PROBE_MIN_RESERVE = 1_000_000_000
+PROBE_MIN_TRADES = 5
 PROBE_MIN_BUYERS = 3
-PROBE_MIN_RATIO = 0.58
-PROBE_MAX_DOMINANCE = 0.5
-PROBE_MIN_NET = 100_000_000
-PROBE_MIN_MOMENTUM = -0.01
-PROBE_MAX_MOMENTUM = 0.15
+PROBE_MIN_RATIO = 0.62
+PROBE_MAX_DOMINANCE = 0.4
+PROBE_MIN_NET = 150_000_000
+PROBE_MIN_MOMENTUM = 0.00
+PROBE_MAX_MOMENTUM = 0.12
 
-# Probe fallback tier, only when behind guardrail pace
-FALLBACK_MIN_RESERVE = 500_000_000
-FALLBACK_MIN_TRADES = 3
-FALLBACK_MIN_BUYERS = 2
-FALLBACK_MIN_RATIO = 0.50
-FALLBACK_MAX_DOMINANCE = 0.65
-FALLBACK_MIN_NET = 0
-FALLBACK_MIN_MOMENTUM = -0.04
-FALLBACK_MAX_MOMENTUM = 0.15
+# Probe fallback tier: late and only when behind pace
+FALLBACK_START_SLOTS = 18_000
+FALLBACK_MIN_RESERVE = 800_000_000
+FALLBACK_MIN_TRADES = 4
+FALLBACK_MIN_BUYERS = 3
+FALLBACK_MIN_RATIO = 0.55
+FALLBACK_MAX_DOMINANCE = 0.5
+FALLBACK_MIN_NET = 50_000_000
+FALLBACK_MIN_MOMENTUM = -0.02
+FALLBACK_MAX_MOMENTUM = 0.12
 
 # Alpha exits
 STOP_LOSS = -0.15
@@ -72,14 +73,16 @@ FLOW_EXIT_RATIO = 0.25
 # Probe exits: faster loss control
 PROBE_STOP = -0.08
 PROBE_TARGET = 0.08
-PROBE_MAX_HOLD = 900
+PROBE_MAX_HOLD = 720
+PROBE_FLOW_AGE = 180
+PROBE_FLOW_RATIO = 0.35
 
 # Participation
 GUARDRAIL_TARGET = 20
 PACING_SLOTS = 13_500
-MAX_PROBES_OPEN = 3
-MAX_PROBE_ATTEMPTS = 40
-MAX_ALPHA_ENTRIES = 4
+MAX_PROBES_OPEN = 2
+MAX_PROBE_ATTEMPTS = 28
+MAX_ALPHA_ENTRIES = 3
 MAX_ATTEMPTS_PER_COIN = 1
 
 # Reliability
@@ -338,13 +341,13 @@ def target_count(slot):
 
 
 
-def projected_count():
+def projected_probes():
     projected = len(QUALIFIED)
     for key, holding in HOLDINGS.items():
-        if holding["mode"] == "probe" and holding["cost"] >= PROBE_MIN and key not in QUALIFIED:
+        if holding["mode"] in ("probe", "fallback") and holding["cost"] >= PROBE_MIN and key not in QUALIFIED:
             projected += 1
     for key, intent in PENDING.items():
-        if intent["side"] == "buy" and intent["mode"] == "probe" and intent["quote"] >= PROBE_MIN and key not in QUALIFIED:
+        if intent["side"] == "buy" and intent["mode"] in ("probe", "fallback") and intent["quote"] >= PROBE_MIN and key not in QUALIFIED:
             projected += 1
     return projected
 
@@ -403,7 +406,7 @@ def reconcile(state, batch, slot):
 
                     if (
                         holding
-                        and holding["mode"] == "probe"
+                        and holding["mode"] in ("probe", "fallback")
                         and holding["cost"] >= PROBE_MIN
                     ):
                         QUALIFIED.add(key)
@@ -743,8 +746,9 @@ def on_batch(state, batch):
         if intent["side"] == "buy" and intent["mode"] in ("probe", "fallback")
     )
 
-    projected = projected_count()
+    projected = projected_probes()
     target = target_count(slot)
+    elapsed = slot - FIRST_SLOT
     behind_schedule = projected < target
 
     allow_probe = (
@@ -752,7 +756,11 @@ def on_batch(state, batch):
         and active_probes < MAX_PROBES_OPEN
         and PROBE_ATTEMPTS < MAX_PROBE_ATTEMPTS
     )
-    allow_fallback = allow_probe and behind_schedule
+    allow_fallback = (
+        allow_probe
+        and behind_schedule
+        and elapsed >= FALLBACK_START_SLOTS
+    )
 
     # 3. Free capital
     if callable(get(state, "free_cash_lamports")):
