@@ -4,7 +4,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bot
 
-# QUIET EDGE 11 - QE9 BASE, LET WINNERS RUN
+# QUIET EDGE 12 - QE9 BASE, EXTENDED RECOVERY
 SOL = 1_000_000_000
 MAX_POSITIONS = 5
 MAX_ORDERS = 16
@@ -67,7 +67,7 @@ FLOW_EXIT_RATIO = 0.25
 # Probe exits: longer recovery window
 PROBE_STOP = -0.07
 PROBE_TARGET = 0.09
-PROBE_MAX_HOLD = 2400
+PROBE_MAX_HOLD = 3000
 PROBE_FLOW_AGE = 450
 PROBE_FLOW_RATIO = 0.3
 PROBE_TRAIL_START = 0.05
