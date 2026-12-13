@@ -1,108 +1,99 @@
-"""QUIET EDGE 31 - later probe confirmation.
+"""QUIET EDGE 31: deterministic Pump.fun paper replay bot.
 
-Paper-replay bot for the pump.fun 6h task: the harness sends a hello
-handshake (fees, limits), then streams each batch of curve events keyed
-by slot; on_batch answers every batch with a list of orders (buy/sell
-intents) for that slot. Deterministic: identical batches in identical
-slot order always produce identical orders.
+The hello message fixes capital and caps, each batch carries chain events for
+one slot, and on_batch answers with the orders decided on that slot.  A quiet
+tape filter admits a few larger alpha buys, while small delayed probes keep
+the distinct-coin guardrail pacing ahead of schedule.  Identical hello and
+batch streams always produce identical orders: no clock, no randomness, and
+every tie is broken by mint address.
 """
 
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
-import makefun_bot
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+)
+import makefun_bot  # noqa: E402
 
-# QUIET EDGE 31 - LATER PROBE CONFIRMATION
 SOL = 1_000_000_000
 MAX_POSITIONS = 5
 MAX_ORDERS = 16
-
-# Sizing
 ALPHA_SIZE = 260_000_000
 ALPHA_MAX = 260_000_000
 PROBE_SIZE = 10_000_000
 PROBE_MIN = 10_000_000
 RESERVE_BPS = 100
 CASH_BUFFER = 80_000_000
-
-# Execution
 FEE_BPS = 125
 BUY_SLIPPAGE = 200
 PROBE_SLIPPAGE = 150
 SELL_SLIPPAGE = 10_000
 TX_FALLBACK = 105_000
 
-# Alpha filters
 WINDOW = 600
 MIN_AGE = 300
 MIN_RESERVE = 2_000_000_000
-MAX_STALE = 1800
+MAX_STALE = 1_800
 MIN_TRADES = 10
 MIN_BUYERS = 6
 MIN_NET_SOL = 800_000_000
 MIN_BUY_RATIO = 0.72
 MIN_RECENT_RATIO = 0.63
-MAX_DOMINANCE = 0.3
+MAX_DOMINANCE = 0.30
 MAX_CREATOR_SHARE = 0.15
 MIN_MOMENTUM = 0.025
-MAX_MOMENTUM = 0.1
+MAX_MOMENTUM = 0.10
 ALPHA_CONFIRM = 0.006
 
-# Probe filters: normal tier. Probes wait for a later slot (age >= 450)
-# so the batch tape has enough confirmation before spending fees.
 PROBE_MIN_AGE = 450
 PROBE_MIN_RESERVE = 800_000_000
 PROBE_MIN_TRADES = 5
 PROBE_MIN_BUYERS = 3
-PROBE_MIN_RATIO = 0.6
+PROBE_MIN_RATIO = 0.60
 PROBE_MAX_DOMINANCE = 0.45
 PROBE_MIN_NET = 100_000_000
 PROBE_MIN_MOMENTUM = 0.01
 PROBE_MAX_MOMENTUM = 0.08
 PROBE_CONFIRM = 0.004
-PROBE_LATE_MIN = 0.00
+PROBE_LATE_MIN = 0
 PROBE_LATE_RATIO = 0.55
 
+ALPHA_STOP = -0.15
+ALPHA_TP = 0.30
+ALPHA_TRAIL_START = 0.12
+ALPHA_GIVEBACK = 0.085
+ALPHA_MAX_HOLD = 2_400
+ALPHA_FLOW_AGE = 300
+ALPHA_FLOW_RATIO = 0.25
 
-# Alpha exits
-STOP_LOSS = -0.15
-TAKE_PROFIT = 0.30
-TRAIL_START = 0.12
-TRAIL_GIVEBACK = 0.085
-MAX_HOLD = 2400
-FLOW_EXIT_AGE = 300
-FLOW_EXIT_RATIO = 0.25
-
-# Probe exits: longer recovery window
 PROBE_STOP = -0.07
 PROBE_TARGET = 0.09
-PROBE_MAX_HOLD = 2400
+PROBE_MAX_HOLD = 2_400
 PROBE_FLOW_AGE = 450
-PROBE_FLOW_RATIO = 0.3
+PROBE_FLOW_RATIO = 0.30
 PROBE_TRAIL_START = 0.05
-PROBE_TRAIL_GIVEBACK = 0.03
+PROBE_GIVEBACK = 0.03
 
-# Participation
 GUARDRAIL_TARGET = 21
 PACING_SLOTS = 15_000
 MAX_PROBES_OPEN = 2
 MAX_PROBE_ATTEMPTS = 32
 MAX_ALPHA_ENTRIES = 4
 MAX_ATTEMPTS_PER_COIN = 1
-
-# Reliability
 PENDING_TIMEOUT = 20
 COOLDOWN_SLOTS = 30
 TAPE_LIMIT = 100
-TAPE_EXPIRY = 2400
+TAPE_EXPIRY = 2_400
 PRUNE_INTERVAL = 256
 EMERGENCY_DD = 0.12
 DEFENSIVE_DD = 0.05
+STALE_EXIT_AGE = 300
+ALPHA_MIN_QUOTE = 40_000_000
 
-# Persistent state carried across batches
+# Tape rows are (slot, is_buy, lamports, user, price) with price quote/token.
 TAPES = {}
-MINTS = {}
+MINTS = {}  # mint -> first slot seen
 CREATORS = {}
 PENDING = {}
 HOLDINGS = {}
@@ -119,770 +110,517 @@ ALPHA_ATTEMPTS = 0
 
 
 def get(obj, key, default=None):
+    """Read key from a dict or an object, returning default when absent."""
+    if obj is None:
+        return default
     if isinstance(obj, dict):
         return obj.get(key, default)
     return getattr(obj, key, default)
 
 
 def integer(value, default=0):
+    """Best-effort int conversion for u64 strings and plain numbers."""
     try:
+        if value is None or isinstance(value, bool):
+            return default
         return int(value)
-    except (TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError):
         return default
 
 
-def mint_key(value):
-    return str(value)
+def tx_fee(state):
+    fn = get(state, "tx_fee_lamports")
+    if callable(fn):
+        try:
+            return integer(fn(), TX_FALLBACK)
+        except Exception:
+            return TX_FALLBACK
+    return TX_FALLBACK
 
 
-def position_amount(position):
-    return integer(get(position, "token_amount", 0))
+def curve_of(state, mint):
+    curves = get(state, "curves", {}) or {}
+    if isinstance(curves, dict):
+        return curves.get(mint)
+    return get(curves, mint)
 
 
-def position_cost(position):
-    return integer(get(position, "cost_lamports", 0))
+def positions_of(state):
+    positions = get(state, "positions", {}) or {}
+    return positions if isinstance(positions, dict) else {}
 
 
-def reserve_of(curve):
-    return integer(get(
-        curve, "real_sol_reserves",
-        get(curve, "real_quote_reserves", 0)
-    ))
-
-
-def reserves_slot(curve):
-    return integer(get(curve, "reserves_slot", 0))
-
-
-def curve_age(curve, slot):
-    return slot - integer(get(curve, "created_slot", 0))
-
-
-def fee_of(state):
-    # Per-transaction fee advertised in the hello handshake.
-    fees = get(get(state, "hello", {}), "fees", {})
-    return (
-        integer(get(fees, "base_fee_lamports", 5000)) +
-        integer(get(fees, "priority_fee_lamports", 100000))
-    )
+def cash_of(state):
+    cash = get(state, "cash")
+    if cash is not None:
+        return integer(cash)
+    return integer(get(get(state, "account", {}), "cash_lamports"))
 
 
 def ingest(state, batch, slot):
-    """Fold one batch of events (at this slot) into the per-mint tapes."""
-    touched = {}
-
+    """Fold this batch's events into the per-mint trade tapes."""
     for event in get(batch, "events", []) or []:
         mint = get(event, "mint")
-        if mint is None:
+        if not mint:
             continue
-
-        key = mint_key(mint)
-        touched[key] = mint
-        MINTS[key] = mint
-
-        if str(get(event, "type", "")) == "CompleteEvent":
-            COMPLETED.add(key)
-            continue
-
+        MINTS.setdefault(mint, slot)
         creator = get(event, "creator")
-        if creator is not None:
-            CREATORS[key] = str(creator)
-
-        if get(event, "is_buy") is None:
+        if creator:
+            CREATORS[mint] = creator
+        if get(event, "event") == "CompleteEvent":
+            COMPLETED.add(mint)
             continue
-
-        curve = get(state, "curves", {}).get(mint)
-        if curve is not None and bool(get(curve, "complete", False)):
-            COMPLETED.add(key)
+        is_buy = get(event, "is_buy")
+        if is_buy is None:
             continue
-
-        buy = bool(get(event, "is_buy"))
-        amount = integer(get(
-            event, "sol_amount",
-            get(event, "quote_amount", 0)
-        ))
-
+        curve = curve_of(state, mint)
+        if mint in COMPLETED or get(curve, "complete"):
+            continue
+        amount = integer(get(event, "sol_amount"))
+        if amount <= 0:
+            amount = integer(get(event, "quote_amount"))
         if amount <= 0:
             continue
-
-        q = integer(get(
-            event, "virtual_sol_reserves",
-            get(event, "virtual_quote_reserves", 0)
-        ))
-        t = integer(get(event, "virtual_token_reserves", 0))
-
-        if q <= 0 or t <= 0:
+        quote_reserves = integer(get(event, "virtual_quote_reserves"))
+        if quote_reserves <= 0:
+            quote_reserves = integer(get(event, "virtual_sol_reserves"))
+        token_reserves = integer(get(event, "virtual_token_reserves"))
+        if quote_reserves <= 0 or token_reserves <= 0:
             continue
-
-        tape = TAPES.get(key)
-        if tape is None:
-            tape = {
-                "trades": [],
-                "last": slot,
-                "creator": CREATORS.get(key, "")
-            }
-            TAPES[key] = tape
-
-        tape["last"] = slot
-        tape["creator"] = CREATORS.get(key, tape["creator"])
-
-        tape["trades"].append((
-            slot, buy, amount,
-            str(get(event, "user", "")), q / t
-        ))
-
-        while len(tape["trades"]) > TAPE_LIMIT:
-            tape["trades"].pop(0)
-
-        while (
-            tape["trades"] and
-            tape["trades"][0][0] < slot - WINDOW
-        ):
-            tape["trades"].pop(0)
-
-    return touched
+        event_slot = integer(get(event, "slot"), slot)
+        tape = TAPES.setdefault(mint, [])
+        tape.append(
+            (event_slot, bool(is_buy), amount, get(event, "user"),
+             quote_reserves / token_reserves)
+        )
+        if len(tape) > TAPE_LIMIT:
+            del tape[: len(tape) - TAPE_LIMIT]
+        cutoff = slot - WINDOW
+        while tape and tape[0][0] < cutoff:
+            tape.pop(0)
 
 
-def calculate_metrics(tape, slot):
-    """Windowed flow metrics for one mint as of the current slot."""
-    if not tape or not tape["trades"]:
-        return None
+def metrics(mint, slot):
+    """Summarise the trailing WINDOW slots of one mint's tape."""
+    tape = [row for row in TAPES.get(mint, []) if slot - WINDOW <= row[0] <= slot]
+    count = len(tape)
+    empty = {
+        "count": 0, "buyers": 0, "net": 0, "ratio": 0.0, "recent_ratio": 0.0,
+        "dominance": 1.0, "creator_share": 0.0, "momentum": 0.0,
+        "late_ratio": 0.0, "late_count": 0, "late_momentum": 0.0,
+        "confirm": 0.0, "last_buy_slot": 0,
+    }
+    if not count:
+        return empty
+    buys = [row for row in tape if row[1]]
+    buy_amount = sum(row[2] for row in buys)
+    sell_amount = sum(row[2] for row in tape if not row[1])
+    by_user = {}
+    for row in buys:
+        by_user[row[3]] = by_user.get(row[3], 0) + row[2]
+    creator = CREATORS.get(mint)
+    recent = [row for row in tape if row[0] >= slot - WINDOW // 3]
+    late = [row for row in tape if row[0] >= slot - WINDOW // 2]
 
-    wallets = {}
-    buy_volume = sell_volume = 0
-    creator_volume = 0
-    recent_buy = recent_sell = 0
-    late_buy = late_sell = 0
-    first_price = last_price = 0
-    late_first = late_last = 0
-    count = dominant = late_count = 0
-    last_buy_slot = 0
-    creator = tape["creator"]
+    def ratio(rows):
+        total = sum(row[2] for row in rows)
+        if not total:
+            return 0.0
+        return sum(row[2] for row in rows if row[1]) / total
 
-    for s, buy, amount, user, price in tape["trades"]:
-        if s < slot - WINDOW:
-            continue
+    def momentum(rows):
+        if len(rows) < 2 or rows[0][4] <= 0:
+            return 0.0
+        return rows[-1][4] / rows[0][4] - 1.0
 
-        if first_price == 0:
-            first_price = price
-        last_price = price
-        count += 1
-        recent = s >= slot - WINDOW // 3
-        late = s >= slot - WINDOW // 2
-        if late:
-            if late_first == 0:
-                late_first = price
-            late_last = price
-            late_count += 1
-
-        if buy:
-            buy_volume += amount
-            wallets[user] = wallets.get(user, 0) + amount
-            dominant = max(dominant, wallets[user])
-
-            if creator and user == creator:
-                creator_volume += amount
-
-            last_buy_slot = s
-            if recent:
-                recent_buy += amount
-            if late:
-                late_buy += amount
-        else:
-            sell_volume += amount
-            if recent:
-                recent_sell += amount
-            if late:
-                late_sell += amount
-
-    total = buy_volume + sell_volume
-    recent_total = recent_buy + recent_sell
-    late_total = late_buy + late_sell
-
-    if not count or not first_price or not buy_volume:
-        return None
-
-    momentum = last_price / first_price - 1 if first_price else 0
-    late_momentum = late_last / late_first - 1 if late_first else 0
+    whole = momentum(tape)
+    late_momentum = momentum(late)
+    recent_momentum = momentum(recent)
     return {
         "count": count,
-        "buyers": len(wallets),
-        "net": buy_volume - sell_volume,
-        "ratio": buy_volume / total if total else 0,
-        "dominance": dominant / buy_volume if buy_volume else 1,
-        "creator": creator_volume / buy_volume if buy_volume else 0,
-        "recent": (
-            recent_buy / recent_total
-            if recent_total else 0
-        ),
-        "momentum": momentum,
+        "buyers": len(by_user),
+        "net": buy_amount - sell_amount,
+        "ratio": ratio(tape),
+        "recent_ratio": ratio(recent),
+        "dominance": (max(by_user.values()) / buy_amount) if buy_amount else 1.0,
+        "creator_share": (by_user.get(creator, 0) / buy_amount)
+        if creator and buy_amount else 0.0,
+        "momentum": whole,
+        "late_ratio": ratio(late),
+        "late_count": len(late),
         "late_momentum": late_momentum,
-        "confirm_momentum": min(momentum, late_momentum),
-        "late_ratio": late_buy / late_total if late_total else 0,
-        "late_count": late_count,
-        "last_buy_slot": last_buy_slot,
+        "confirm": min(recent_momentum, late_momentum),
+        "last_buy_slot": max((row[0] for row in buys), default=0),
     }
 
 
-def liquidation_value(curve, amount, tx_fee):
-    if curve is None or amount <= 0:
+def liquidation(state, mint, amount):
+    """Net lamports a full sell should realise at the latest reserves."""
+    if amount <= 0:
         return 0
-
-    q = reserve_of(curve)
-    t = integer(get(curve, "real_token_reserves", 0))
-
-    if q <= 0 or t <= 0:
+    curve = curve_of(state, mint)
+    quote_reserves = integer(get(curve, "virtual_quote_reserves"))
+    token_reserves = integer(get(curve, "virtual_token_reserves"))
+    if quote_reserves <= 0 or token_reserves <= 0:
         return 0
-
-    gross = q * amount // (t + amount)
+    gross = quote_reserves * amount // (token_reserves + amount)
     fee = gross * FEE_BPS // 10_000
-    return max(0, gross - fee - tx_fee)
+    return max(0, gross - fee - tx_fee(state))
 
 
-def equity_value(state, tx_fee):
-    equity = integer(get(state, "cash", 0))
-
-    for mint, position in get(state, "positions", {}).items():
-        equity += liquidation_value(
-            get(state, "curves", {}).get(mint),
-            position_amount(position),
-            tx_fee
-        )
-
-    for intent in PENDING.values():
-        if intent["side"] == "buy":
-            equity -= intent["quote"] + tx_fee
-
-    return equity
+def equity(state):
+    total = cash_of(state)
+    for mint, holding in positions_of(state).items():
+        total += liquidation(state, mint, integer(get(holding, "token_amount")))
+    for pending in PENDING.values():
+        if pending["side"] == "buy":
+            total -= pending["quote"]
+    return total
 
 
 def target_count(slot):
-    """Guardrail pacing: how many probe coins should be done by this slot."""
     if FIRST_SLOT is None:
         return 2
-
     elapsed = max(0, slot - FIRST_SLOT)
-    return min(
-        GUARDRAIL_TARGET,
-        2 + elapsed * 20 // PACING_SLOTS
-    )
+    return min(GUARDRAIL_TARGET, 2 + elapsed * 20 // PACING_SLOTS)
 
 
 def projected_probes():
-    projected = len(QUALIFIED)
-    for key, holding in HOLDINGS.items():
-        if holding["mode"] == "probe" and holding["cost"] >= PROBE_MIN and key not in QUALIFIED:
-            projected += 1
-    for key, intent in PENDING.items():
-        if intent["side"] == "buy" and intent["mode"] == "probe" and intent["quote"] >= PROBE_MIN and key not in QUALIFIED:
-            projected += 1
-    return projected
+    mints = set(QUALIFIED)
+    for mint, holding in HOLDINGS.items():
+        if holding["kind"] == "probe" and holding["cost"] >= PROBE_MIN:
+            mints.add(mint)
+    for mint, pending in PENDING.items():
+        if (pending["side"] == "buy" and pending["kind"] == "probe"
+                and pending["quote"] >= PROBE_MIN):
+            mints.add(mint)
+    return len(mints)
 
 
 def prune(slot):
     global LAST_PRUNE
-
     if slot - LAST_PRUNE < PRUNE_INTERVAL:
         return
-
     LAST_PRUNE = slot
-
-    for key in list(TAPES):
-        if (
-            slot - TAPES[key]["last"] > TAPE_EXPIRY
-            or key in COMPLETED
-        ):
-            del TAPES[key]
-
-    for key in list(COOLDOWN):
-        if slot >= COOLDOWN[key]:
-            del COOLDOWN[key]
+    for mint in list(TAPES):
+        tape = TAPES[mint]
+        if mint in COMPLETED or not tape or tape[-1][0] < slot - TAPE_EXPIRY:
+            del TAPES[mint]
+            if mint not in HOLDINGS and mint not in PENDING:
+                MINTS.pop(mint, None)
+    for mint in list(COOLDOWN):
+        if COOLDOWN[mint] <= slot:
+            del COOLDOWN[mint]
 
 
-def reconcile(state, batch, slot):
-    """Match pending orders against the positions reported in this batch."""
-    positions = get(state, "positions", {})
-    curves = get(state, "curves", {})
-
-    for key in list(PENDING):
-        intent = PENDING[key]
-        mint = intent["mint"]
+def reconcile(state, slot):
+    """Match pending orders and unknown positions against the account."""
+    positions = positions_of(state)
+    shim_pending = {
+        get(get(p, "order", {}), "mint")
+        for p in (get(state, "pending", {}) or {}).values()
+    }
+    for mint in list(PENDING):
+        pending = PENDING[mint]
         position = positions.get(mint)
-        amount = position_amount(position) if position else 0
-        curve = curves.get(mint)
-
-        if curve is not None and bool(get(curve, "complete", False)):
-            COMPLETED.add(key)
-
-        if intent["side"] == "buy":
+        amount = integer(get(position, "token_amount")) if position else 0
+        if pending["side"] == "buy":
             if amount > 0:
-                HOLDINGS[key] = {
-                    "mint": mint,
-                    "mode": intent["mode"],
-                    "opened": slot,
+                HOLDINGS[mint] = {
+                    "kind": pending["kind"],
+                    "entry_slot": pending["slot"],
                     "peak": -1.0,
-                    "cost": position_cost(position),
+                    "cost": integer(get(position, "cost_lamports")),
+                    "amount": amount,
                 }
-                TRADED.add(key)
-                del PENDING[key]
-                continue
-
-        elif intent["side"] == "sell":
-            if amount < intent["before"]:
+                TRADED.add(mint)
+                del PENDING[mint]
+            elif (slot - pending["slot"] >= PENDING_TIMEOUT
+                    or mint in COMPLETED or mint not in shim_pending):
+                del PENDING[mint]
+                COOLDOWN[mint] = slot + COOLDOWN_SLOTS
+        else:
+            if amount < pending["amount_before"]:
                 if amount == 0:
-                    holding = HOLDINGS.get(key)
-
-                    if (
-                        holding
-                        and holding["mode"] == "probe"
-                        and holding["cost"] >= PROBE_MIN
-                    ):
-                        QUALIFIED.add(key)
-
-                    HOLDINGS.pop(key, None)
-
-                del PENDING[key]
-                continue
-
-        if slot - intent["slot"] >= PENDING_TIMEOUT or key in COMPLETED:
-            del PENDING[key]
-            COOLDOWN[key] = slot + COOLDOWN_SLOTS
-
+                    if (pending["kind"] == "probe"
+                            and pending["cost_before"] >= PROBE_MIN):
+                        QUALIFIED.add(mint)
+                    HOLDINGS.pop(mint, None)
+                elif mint in HOLDINGS:
+                    HOLDINGS[mint]["amount"] = amount
+                    HOLDINGS[mint]["cost"] = integer(
+                        get(position, "cost_lamports"))
+                del PENDING[mint]
+            elif (slot - pending["slot"] >= PENDING_TIMEOUT
+                    or mint in COMPLETED or mint not in shim_pending):
+                del PENDING[mint]
+                COOLDOWN[mint] = slot + COOLDOWN_SLOTS
     for mint, position in positions.items():
-        key = mint_key(mint)
-
-        if position_amount(position) <= 0:
-            continue
-
-        if key not in HOLDINGS:
-            HOLDINGS[key] = {
-                "mint": mint,
-                "mode": "alpha",
-                "opened": slot,
-                "peak": -1.0,
-                "cost": position_cost(position),
-            }
-            TRADED.add(key)
-            PENDING.pop(key, None)
-
-    for key in list(HOLDINGS):
-        mint = HOLDINGS[key]["mint"]
-        position = positions.get(mint)
-
-        if position is not None and position_amount(position) > 0:
-            continue
-
-        curve = curves.get(mint)
-
-        if key in COMPLETED or (
-            curve is not None and bool(get(curve, "complete", False))
-        ):
-            COMPLETED.add(key)
-            HOLDINGS.pop(key, None)
-            PENDING.pop(key, None)
-
-
-def eligible(state, mint, key, slot):
-    if (
-        key in COMPLETED
-        or key in TRADED
-        or key in QUALIFIED
-        or key in PENDING
-        or key in HOLDINGS
-        or COOLDOWN.get(key, 0) > slot
-        or ATTEMPTS.get(key, 0) >= MAX_ATTEMPTS_PER_COIN
-    ):
-        return None
-
-    curve = get(state, "curves", {}).get(mint)
-
-    if curve is None or bool(get(curve, "complete", False)):
-        return None
-
-    if curve_age(curve, slot) < PROBE_MIN_AGE:
-        return None
-
-    if slot - reserves_slot(curve) > MAX_STALE:
-        return None
-
-    if reserve_of(curve) < PROBE_MIN_RESERVE:
-        return None
-
-    if integer(get(curve, "real_token_reserves", 0)) <= 0:
-        return None
-
-    return curve
-
-
-def make_candidate(state, mint, key, slot, allow_probe):
-    """Score one mint for this slot; probe tier first, then alpha tier."""
-    curve = eligible(state, mint, key, slot)
-    tape = TAPES.get(key)
-
-    if curve is None or tape is None:
-        return None
-
-    m = calculate_metrics(tape, slot)
-
-    if m is None:
-        return None
-
-    momentum = m["momentum"]
-    reserve = reserve_of(curve)
-    age = curve_age(curve, slot)
-
-    if allow_probe:
-        probe = (
-            reserve >= PROBE_MIN_RESERVE
-            and m["count"] >= PROBE_MIN_TRADES
-            and m["buyers"] >= PROBE_MIN_BUYERS
-            and m["ratio"] >= PROBE_MIN_RATIO
-            and m["net"] >= PROBE_MIN_NET
-            and m["dominance"] <= PROBE_MAX_DOMINANCE
-            and PROBE_MIN_MOMENTUM <= momentum <= PROBE_MAX_MOMENTUM
-            and m["confirm_momentum"] >= PROBE_CONFIRM
-            and m["late_momentum"] >= PROBE_LATE_MIN
-            and m["late_ratio"] >= PROBE_LATE_RATIO
-        )
-        if probe:
-            cap = reserve * RESERVE_BPS // 10_000
-
-            if callable(get(state, "max_buy_lamports")):
-                cap = min(
-                    cap,
-                    integer(state.max_buy_lamports(mint))
-                )
-
-            quote = min(PROBE_SIZE, cap)
-
-            if quote >= PROBE_MIN:
-                score = (
-                    2 * m["ratio"]
-                    + m["recent"]
-                    + min(reserve / SOL, 20) * 0.04
-                    - m["dominance"] * 2
-                    - abs(momentum - 0.025) * 2
-                )
-                return (score, mint, key, "probe", quote)
-
-    alpha = (
-        ALPHA_ATTEMPTS < MAX_ALPHA_ENTRIES
-        and age >= MIN_AGE
-        and reserve >= MIN_RESERVE
-        and m["count"] >= MIN_TRADES
-        and m["buyers"] >= MIN_BUYERS
-        and m["net"] >= MIN_NET_SOL
-        and m["ratio"] >= MIN_BUY_RATIO
-        and m["recent"] >= MIN_RECENT_RATIO
-        and m["dominance"] <= MAX_DOMINANCE
-        and m["creator"] <= MAX_CREATOR_SHARE
-        and MIN_MOMENTUM <= momentum <= MAX_MOMENTUM
-        and m["confirm_momentum"] >= ALPHA_CONFIRM
-    )
-
-    if not alpha:
-        return None
-
-    desired = min(
-        ALPHA_MAX,
-        ALPHA_SIZE + min(
-            20_000_000,
-            max(0, m["net"] // 40)
-        )
-    )
-    quote = min(
-        desired,
-        reserve * RESERVE_BPS // 10_000
-    )
-
-    if callable(get(state, "max_buy_lamports")):
-        quote = min(
-            quote,
-            integer(state.max_buy_lamports(mint))
-        )
-
-    if quote < 40_000_000:
-        return None
-
-    score = (
-        4 * m["ratio"]
-        + 2 * m["recent"]
-        + 2 * min(m["net"] / max(reserve, 1), 0.2)
-        + min(m["buyers"], 15) * 0.08
-        - m["dominance"] * 2
-        - max(0, momentum - 0.12) * 3
-    )
-
-    return (score, mint, key, "alpha", quote)
-
-
-def on_batch(state, batch):
-    """One batch in, orders out: exits first, then fresh entries."""
-    global FIRST_SLOT, EQUITY_PEAK
-    global PROBE_ATTEMPTS, ALPHA_ATTEMPTS
-
-    slot = integer(get(batch, "slot", get(state, "slot", 0)))
-
-    if FIRST_SLOT is None:
-        FIRST_SLOT = slot
-
-    tx_fee = fee_of(state)
-
-    ingest(state, batch, slot)
-    reconcile(state, batch, slot)
-    prune(slot)
-
-    positions = get(state, "positions", {})
-    curves = get(state, "curves", {})
-    equity = equity_value(state, tx_fee)
-
-    if equity > EQUITY_PEAK:
-        EQUITY_PEAK = equity
-
-    drawdown = (
-        max(0, (EQUITY_PEAK - equity) / EQUITY_PEAK)
-        if EQUITY_PEAK > 0 else 0
-    )
-    emergency = drawdown >= EMERGENCY_DD
-    defensive = drawdown >= DEFENSIVE_DD
-    orders = []
-
-    # 1. Exit positions: sell orders for holdings that hit their rules.
-    for mint in sorted(positions.keys(), key=mint_key):
-        if len(orders) >= MAX_ORDERS:
-            break
-
-        key = mint_key(mint)
-        position = positions[mint]
-        holding = HOLDINGS.get(key)
-
-        if holding is None or key in PENDING:
-            continue
-
-        curve = curves.get(mint)
-
-        if curve is None or bool(get(curve, "complete", False)):
-            continue
-
-        amount = position_amount(position)
-
+        amount = integer(get(position, "token_amount"))
         if amount <= 0:
             continue
+        if mint in HOLDINGS:
+            HOLDINGS[mint]["amount"] = amount
+            cost = integer(get(position, "cost_lamports"))
+            if cost > 0:
+                HOLDINGS[mint]["cost"] = cost
+        elif mint not in PENDING:
+            HOLDINGS[mint] = {
+                "kind": "alpha",
+                "entry_slot": slot,
+                "peak": -1.0,
+                "cost": integer(get(position, "cost_lamports")),
+                "amount": amount,
+            }
+            TRADED.add(mint)
+    for mint in list(HOLDINGS):
+        if mint not in positions and mint in COMPLETED and mint not in PENDING:
+            holding = HOLDINGS.pop(mint)
+            if holding["kind"] == "probe" and holding["cost"] >= PROBE_MIN:
+                QUALIFIED.add(mint)
 
-        cost = max(holding["cost"], position_cost(position))
 
-        if cost <= 0:
+def eligible(state, mint, slot):
+    """Common gate for any fresh entry; returns (curve, age, reserve)."""
+    if (mint in COMPLETED or mint in TRADED or mint in QUALIFIED
+            or mint in PENDING or mint in HOLDINGS):
+        return None
+    if COOLDOWN.get(mint, 0) > slot:
+        return None
+    if ATTEMPTS.get(mint, 0) >= MAX_ATTEMPTS_PER_COIN:
+        return None
+    curve = curve_of(state, mint)
+    if curve is None or get(curve, "complete"):
+        return None
+    created = get(curve, "created_slot")
+    if created is None:
+        created = MINTS.get(mint, slot)
+    age = slot - integer(created)
+    if age < PROBE_MIN_AGE:
+        return None
+    if slot - integer(get(curve, "reserves_slot"), slot) > MAX_STALE:
+        return None
+    reserve = integer(get(curve, "real_quote_reserves"))
+    if reserve < PROBE_MIN_RESERVE:
+        return None
+    if integer(get(curve, "real_token_reserves")) <= 0:
+        return None
+    return curve, age, reserve
+
+
+def reserve_cap(state, mint, reserve):
+    cap = reserve * RESERVE_BPS // 10_000
+    fn = get(state, "max_buy_lamports")
+    if callable(fn):
+        try:
+            cap = min(cap, integer(fn(mint)))
+        except Exception:
+            pass
+    return cap
+
+
+def candidate(state, mint, slot, allow_probe, defensive):
+    """Score one mint as a probe first, then as an alpha buy."""
+    gate = eligible(state, mint, slot)
+    if gate is None:
+        return None
+    _curve, age, reserve = gate
+    m = metrics(mint, slot)
+    if allow_probe:
+        if (age >= PROBE_MIN_AGE and reserve >= PROBE_MIN_RESERVE
+                and m["count"] >= PROBE_MIN_TRADES
+                and m["buyers"] >= PROBE_MIN_BUYERS
+                and m["ratio"] >= PROBE_MIN_RATIO
+                and m["dominance"] <= PROBE_MAX_DOMINANCE
+                and m["net"] >= PROBE_MIN_NET
+                and PROBE_MIN_MOMENTUM <= m["momentum"] <= PROBE_MAX_MOMENTUM
+                and m["confirm"] >= PROBE_CONFIRM
+                and m["late_count"] >= PROBE_LATE_MIN
+                and m["late_ratio"] >= PROBE_LATE_RATIO):
+            quote = min(PROBE_SIZE, reserve_cap(state, mint, reserve))
+            if quote >= PROBE_MIN:
+                score = (2.0 * m["ratio"] + m["recent_ratio"]
+                         + min(reserve / SOL, 20.0) * 0.04
+                         - m["dominance"] * 2.0
+                         - abs(m["momentum"] - 0.025) * 2.0)
+                return {"mint": mint, "kind": "probe", "quote": quote,
+                        "score": score}
+    if defensive or ALPHA_ATTEMPTS >= MAX_ALPHA_ENTRIES:
+        return None
+    if (age < MIN_AGE or reserve < MIN_RESERVE
+            or m["count"] < MIN_TRADES or m["buyers"] < MIN_BUYERS
+            or m["net"] < MIN_NET_SOL or m["ratio"] < MIN_BUY_RATIO
+            or m["recent_ratio"] < MIN_RECENT_RATIO
+            or m["dominance"] > MAX_DOMINANCE
+            or m["creator_share"] > MAX_CREATOR_SHARE
+            or not MIN_MOMENTUM <= m["momentum"] <= MAX_MOMENTUM
+            or m["confirm"] < ALPHA_CONFIRM):
+        return None
+    desired = min(ALPHA_MAX,
+                  ALPHA_SIZE + min(20_000_000, max(0, m["net"] // 40)))
+    quote = min(desired, reserve_cap(state, mint, reserve))
+    if quote < ALPHA_MIN_QUOTE:
+        return None
+    score = (4.0 * m["ratio"] + 2.0 * m["recent_ratio"]
+             + 2.0 * min(m["net"] / reserve, 0.2)
+             + min(m["buyers"], 15) * 0.08
+             - m["dominance"] * 2.0
+             - max(0.0, m["momentum"] - 0.12) * 3.0)
+    return {"mint": mint, "kind": "alpha", "quote": quote, "score": score}
+
+
+def exit_orders(state, slot):
+    orders = []
+    for mint in sorted(positions_of(state)):
+        if len(orders) >= MAX_ORDERS or mint in PENDING or mint in COMPLETED:
             continue
-
-        value = liquidation_value(curve, amount, tx_fee)
-        net_return = value / (cost + tx_fee) - 1
-        holding["peak"] = max(holding["peak"], net_return)
-        age = slot - holding["opened"]
-        mode = holding["mode"]
-        exit_now = emergency
-
-        if mode == "probe":
-            exit_now = exit_now or (
-                net_return <= PROBE_STOP
-                or net_return >= PROBE_TARGET
-                or age >= PROBE_MAX_HOLD
-            )
+        position = positions_of(state)[mint]
+        amount = integer(get(position, "token_amount"))
+        cost = integer(get(position, "cost_lamports"))
+        holding = HOLDINGS.get(mint)
+        if amount <= 0 or cost <= 0 or holding is None:
+            continue
+        value = liquidation(state, mint, amount)
+        ret = value / cost - 1.0
+        holding["peak"] = max(holding["peak"], ret)
+        hold_age = slot - holding["entry_slot"]
+        curve = curve_of(state, mint)
+        stale_age = slot - metrics(mint, slot)["last_buy_slot"]
+        # No buy for 300 slots: the tape has gone quiet; leave either kind.
+        leave = stale_age >= STALE_EXIT_AGE
+        if holding["kind"] == "probe":
+            flow = (hold_age >= PROBE_FLOW_AGE and ret < 0.04
+                    and metrics(mint, slot)["recent_ratio"] < PROBE_FLOW_RATIO)
+            leave = (leave or ret <= PROBE_STOP or ret >= PROBE_TARGET
+                     or hold_age >= PROBE_MAX_HOLD or flow)
         else:
-            exit_now = exit_now or (
-                net_return <= STOP_LOSS
-                or net_return >= TAKE_PROFIT
-                or age >= MAX_HOLD
-                or (
-                    holding["peak"] >= TRAIL_START
-                    and net_return <= holding["peak"] - TRAIL_GIVEBACK
-                )
-            )
-
-            tape = TAPES.get(key)
-            metrics = calculate_metrics(tape, slot) if tape else None
-
-            if (
-                metrics is not None
-                and age >= FLOW_EXIT_AGE
-                and metrics["recent"] < FLOW_EXIT_RATIO
-                and net_return < 0.04
-            ):
-                exit_now = True
-
-        if (
-            age >= FLOW_EXIT_AGE
-            and slot - reserves_slot(curve) > MAX_STALE
-        ):
-            exit_now = True
-
-        if not exit_now:
+            flow = (hold_age >= ALPHA_FLOW_AGE and ret < 0.04
+                    and metrics(mint, slot)["recent_ratio"] < ALPHA_FLOW_RATIO)
+            trail = (holding["peak"] >= ALPHA_TRAIL_START
+                     and holding["peak"] - ret >= ALPHA_GIVEBACK)
+            leave = (leave or ret <= ALPHA_STOP or ret >= ALPHA_TP
+                     or hold_age >= ALPHA_MAX_HOLD or trail or flow)
+        if not leave:
             continue
-
         orders.append({
             "side": "sell",
             "mint": mint,
             "token_amount": amount,
             "max_slippage_bps": SELL_SLIPPAGE,
         })
-
-        PENDING[key] = {
-            "mint": mint,
-            "side": "sell",
-            "slot": slot,
-            "mode": mode,
-            "before": amount,
+        PENDING[mint] = {
+            "side": "sell", "kind": holding["kind"], "slot": slot,
+            "amount_before": amount, "cost_before": cost, "quote": 0,
         }
+    return orders
 
+
+def on_batch(state, batch):
+    """Answer one batch: exits first, then ranked fresh entries."""
+    global FIRST_SLOT, EQUITY_PEAK, PROBE_ATTEMPTS, ALPHA_ATTEMPTS
+    slot = integer(get(batch, "slot"), integer(get(state, "slot")))
+    if FIRST_SLOT is None:
+        FIRST_SLOT = slot
+    ingest(state, batch, slot)
+    reconcile(state, slot)
+    prune(slot)
+
+    current = equity(state)
+    EQUITY_PEAK = max(EQUITY_PEAK, current)
+    drawdown = (EQUITY_PEAK - current) / EQUITY_PEAK if EQUITY_PEAK > 0 else 0.0
+    emergency = drawdown >= EMERGENCY_DD
+    defensive = drawdown >= DEFENSIVE_DD
+
+    orders = exit_orders(state, slot)
     if emergency or len(orders) >= MAX_ORDERS:
         return orders
 
-    # 2. Position and guardrail budget for new buy orders this slot.
-    open_count = sum(
-        1 for position in positions.values()
-        if position_amount(position) > 0
-    )
-    pending_buys = sum(
-        1 for intent in PENDING.values()
-        if intent["side"] == "buy"
-    )
-
-    if callable(get(state, "committed_position_count")):
-        occupied = max(
-            open_count + pending_buys,
-            integer(state.committed_position_count())
-        )
+    committed_fn = get(state, "committed_position_count")
+    if callable(committed_fn):
+        try:
+            occupied = integer(committed_fn())
+        except Exception:
+            occupied = len(positions_of(state))
     else:
-        occupied = open_count + pending_buys
-
-    free_positions = max(0, MAX_POSITIONS - occupied)
-
+        occupied = len(positions_of(state)) + sum(
+            1 for p in PENDING.values() if p["side"] == "buy")
+    free_positions = MAX_POSITIONS - occupied
     if free_positions <= 0:
         return orders
 
-    active_probes = sum(
-        1 for holding in HOLDINGS.values()
-        if holding["mode"] == "probe"
-    )
-    active_probes += sum(
-        1 for intent in PENDING.values()
-        if intent["side"] == "buy" and intent["mode"] == "probe"
-    )
+    active_probes = len({
+        mint for mint, h in HOLDINGS.items() if h["kind"] == "probe"
+    } | {
+        mint for mint, p in PENDING.items()
+        if p["side"] == "buy" and p["kind"] == "probe"
+    })
+    # Probe shape wins candidate generation until the guardrail is projected
+    # full; the pacing target only gates how many probes execute by now.
+    allow_probe = (projected_probes() < GUARDRAIL_TARGET
+                   and active_probes < MAX_PROBES_OPEN
+                   and PROBE_ATTEMPTS < MAX_PROBE_ATTEMPTS)
 
-    projected = projected_probes()
-    target = target_count(slot)
-
-    allow_probe = (
-        projected < GUARDRAIL_TARGET
-        and active_probes < MAX_PROBES_OPEN
-        and PROBE_ATTEMPTS < MAX_PROBE_ATTEMPTS
-    )
-
-    # 3. Free capital left for buy orders after pending intents + buffer.
-    if callable(get(state, "free_cash_lamports")):
-        available = integer(state.free_cash_lamports())
+    free_cash_fn = get(state, "free_cash_lamports")
+    if callable(free_cash_fn):
+        try:
+            available = integer(free_cash_fn()) - CASH_BUFFER
+        except Exception:
+            available = cash_of(state) - CASH_BUFFER
     else:
-        available = integer(get(state, "cash", 0))
+        pending_buys = sum(p["quote"] for p in PENDING.values()
+                           if p["side"] == "buy")
+        available = cash_of(state) - pending_buys - CASH_BUFFER
+    # Sells decided above are still in flight; their proceeds are not cash yet.
+    for order in orders:
+        available -= tx_fee(state)
 
-    for intent in PENDING.values():
-        if intent["side"] == "buy":
-            available -= intent["quote"] + tx_fee
+    candidates = []
+    batch_mints = {get(e, "mint") for e in get(batch, "events", []) or []}
+    for mint in list(batch_mints):
+        found = candidate(state, mint, slot, allow_probe, defensive)
+        if found is not None:
+            candidates.append(found)
+    candidates.sort(key=lambda c: (-c["score"], c["mint"]))
 
-    available -= CASH_BUFFER
-
-    if available <= tx_fee:
-        return orders
-
-    probe_candidates = []
-    alpha_candidates = []
-    for key in sorted(TAPES.keys()):
-        mint = MINTS.get(key)
-        if mint is None:
-            continue
-        candidate = make_candidate(state, mint, key, slot, allow_probe)
-        if candidate is None:
-            continue
-        mode = candidate[3]
-        if mode == "probe":
-            probe_candidates.append(candidate)
-        elif not defensive:
-            alpha_candidates.append(candidate)
-    sort_key = lambda item: (-item[0], mint_key(item[1]))
-    probe_candidates.sort(key=sort_key)
-    alpha_candidates.sort(key=sort_key)
-    candidates = probe_candidates + alpha_candidates
-
-    # 5. Execute selected entries as buy orders, best score first.
-    for score, mint, key, mode, quote in candidates:
+    for found in candidates:
         if free_positions <= 0 or len(orders) >= MAX_ORDERS:
             break
-
-        if key in PENDING or key in HOLDINGS:
-            continue
-
-        if mode == "probe":
-            if (
-                not allow_probe
-                or projected >= GUARDRAIL_TARGET
-                or active_probes >= MAX_PROBES_OPEN
-                or PROBE_ATTEMPTS >= MAX_PROBE_ATTEMPTS
-            ):
+        kind = found["kind"]
+        if kind == "probe":
+            if (active_probes >= MAX_PROBES_OPEN
+                    or PROBE_ATTEMPTS >= MAX_PROBE_ATTEMPTS
+                    or projected_probes() >= target_count(slot)):
                 continue
-
-        if mode == "alpha" and ALPHA_ATTEMPTS >= MAX_ALPHA_ENTRIES:
-            continue
-
-        curve = curves.get(mint)
-
-        if curve is None or bool(get(curve, "complete", False)):
-            continue
-
-        if callable(get(state, "max_buy_lamports")):
-            cap = integer(state.max_buy_lamports(mint))
+            minimum = PROBE_MIN
+            slippage = PROBE_SLIPPAGE
         else:
-            cap = reserve_of(curve) * RESERVE_BPS // 10_000
-
-        quote = min(quote, cap)
-
-        if mode == "probe" and quote < PROBE_MIN:
+            if ALPHA_ATTEMPTS >= MAX_ALPHA_ENTRIES:
+                continue
+            minimum = ALPHA_MIN_QUOTE
+            slippage = BUY_SLIPPAGE
+        quote = min(found["quote"], available)
+        if quote < minimum:
             continue
-
-        if mode == "alpha" and quote < 40_000_000:
-            continue
-
-        if available < quote + tx_fee:
-            continue
-
+        mint = found["mint"]
         orders.append({
             "side": "buy",
             "mint": mint,
             "quote_lamports": quote,
-            "max_slippage_bps": (
-                PROBE_SLIPPAGE if mode == "probe"
-                else BUY_SLIPPAGE
-            ),
+            "max_slippage_bps": slippage,
         })
-
-        PENDING[key] = {
-            "mint": mint,
-            "side": "buy",
-            "slot": slot,
-            "mode": mode,
-            "quote": quote,
-            "before": 0,
+        PENDING[mint] = {
+            "side": "buy", "kind": kind, "slot": slot, "quote": quote,
+            "amount_before": 0, "cost_before": 0,
         }
-
-        ATTEMPTS[key] = ATTEMPTS.get(key, 0) + 1
-
-        if mode == "probe":
+        ATTEMPTS[mint] = ATTEMPTS.get(mint, 0) + 1
+        TRADED.add(mint)
+        available -= quote + tx_fee(state)
+        free_positions -= 1
+        if kind == "probe":
             PROBE_ATTEMPTS += 1
             active_probes += 1
-            projected += 1
         else:
             ALPHA_ATTEMPTS += 1
-
-        available -= quote + tx_fee
-        free_positions -= 1
-
     return orders
 
 
