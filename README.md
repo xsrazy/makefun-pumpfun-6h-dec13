@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750/xsrazy/makefun-pumpfun-6h-dec13/rank.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750)
 [![reward](https://make.fun/badge/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750/xsrazy/makefun-pumpfun-6h-dec13/reward.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750)
 
-QUIET EDGE 28 ("Stronger Recent Buy Flow") is a deterministic Pump.fun paper trading bot. It keeps the QE26 selective-alpha sizing, four alpha entries and guardrail structure, and requires stronger recent buy flow (MIN_RECENT_RATIO 0.68) for alpha selection, keeping the 20-coin participation guardrail satisfied. Exits combine take-profit, trailing stop, stop-loss, flow-decay and time-stop rules. Identical event streams always produce identical orders.
+QUIET EDGE 29 ("Stronger Net Inflow Filter") is a deterministic Pump.fun paper trading bot. It keeps the QE26 selective-alpha sizing, four alpha entries and guardrail structure, and requires stronger net inflow (MIN_NET_SOL 1.0 SOL) for alpha selection, keeping the 20-coin participation guardrail satisfied. Exits combine take-profit, trailing stop, stop-loss, flow-decay and time-stop rules. Identical event streams always produce identical orders.
 
 ## Run it
 
