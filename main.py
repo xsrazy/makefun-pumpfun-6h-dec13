@@ -4,7 +4,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bot
 
-# QUIET EDGE 26 - QE22 BASE, ONE MORE ALPHA OPPORTUNITY
+# QUIET EDGE 27 - QE26 BASE, FIFTH ALPHA OPPORTUNITY
 SOL = 1_000_000_000
 MAX_POSITIONS = 5
 MAX_ORDERS = 16
@@ -78,7 +78,7 @@ GUARDRAIL_TARGET = 21
 PACING_SLOTS = 15_000
 MAX_PROBES_OPEN = 2
 MAX_PROBE_ATTEMPTS = 32
-MAX_ALPHA_ENTRIES = 4
+MAX_ALPHA_ENTRIES = 5
 MAX_ATTEMPTS_PER_COIN = 1
 
 # Reliability
