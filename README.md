@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750/xsrazy/makefun-pumpfun-6h-dec13/rank.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750)
 [![reward](https://make.fun/badge/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750/xsrazy/makefun-pumpfun-6h-dec13/reward.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750)
 
-QUIET EDGE 14 ("QE9 Base, Patient Flow Exit") is a deterministic Pump.fun paper trading bot. It keeps the QUIET EDGE 9 confirmed-momentum base and entry filters, making only the probe flow exit more patient so probes are not cut on mild flow decay, while minimum-size probes satisfy the 20-coin participation guardrail. Exits combine take-profit, trailing stop, stop-loss, flow-decay and time-stop rules. Identical event streams always produce identical orders.
+QUIET EDGE 15 ("QE9 Base, Earlier Profit Capture") is a deterministic Pump.fun paper trading bot. It keeps the QUIET EDGE 9 confirmed-momentum base and entry filters, lowering only the probe take-profit target so probe winners are banked earlier, while minimum-size probes satisfy the 20-coin participation guardrail. Exits combine take-profit, trailing stop, stop-loss, flow-decay and time-stop rules. Identical event streams always produce identical orders.
 
 ## Run it
 
