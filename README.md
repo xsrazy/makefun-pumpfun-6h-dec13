@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750/xsrazy/makefun-pumpfun-6h-dec13/rank.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750)
 [![reward](https://make.fun/badge/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750/xsrazy/makefun-pumpfun-6h-dec13/reward.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750)
 
-QUIET EDGE 16 ("QE9 Base, Better Buyer Diversity") is a deterministic Pump.fun paper trading bot. It keeps the QUIET EDGE 9 confirmed-momentum base, requiring at least four distinct buyers before a probe entry so entries have broader demand, while minimum-size probes satisfy the 20-coin participation guardrail. Exits combine take-profit, trailing stop, stop-loss, flow-decay and time-stop rules. Identical event streams always produce identical orders.
+QUIET EDGE 17 ("Fewer, Better Probes") is a deterministic Pump.fun paper trading bot. It keeps the QUIET EDGE 9 confirmed-momentum base and caps probe attempts at 29, so fewer minimum-size probes are spent while the 20-coin participation guardrail stays satisfied. Exits combine take-profit, trailing stop, stop-loss, flow-decay and time-stop rules. Identical event streams always produce identical orders.
 
 ## Run it
 
