@@ -1,3 +1,12 @@
+"""QUIET EDGE 31 - later probe confirmation.
+
+Paper-replay bot for the pump.fun 6h task: the harness sends a hello
+handshake (fees, limits), then streams each batch of curve events keyed
+by slot; on_batch answers every batch with a list of orders (buy/sell
+intents) for that slot. Deterministic: identical batches in identical
+slot order always produce identical orders.
+"""
+
 import os
 import sys
 
@@ -40,7 +49,8 @@ MIN_MOMENTUM = 0.025
 MAX_MOMENTUM = 0.1
 ALPHA_CONFIRM = 0.006
 
-# Probe filters: normal tier
+# Probe filters: normal tier. Probes wait for a later slot (age >= 450)
+# so the batch tape has enough confirmation before spending fees.
 PROBE_MIN_AGE = 450
 PROBE_MIN_RESERVE = 800_000_000
 PROBE_MIN_TRADES = 5
@@ -90,7 +100,7 @@ PRUNE_INTERVAL = 256
 EMERGENCY_DD = 0.12
 DEFENSIVE_DD = 0.05
 
-# Persistent state
+# Persistent state carried across batches
 TAPES = {}
 MINTS = {}
 CREATORS = {}
@@ -149,6 +159,7 @@ def curve_age(curve, slot):
 
 
 def fee_of(state):
+    # Per-transaction fee advertised in the hello handshake.
     fees = get(get(state, "hello", {}), "fees", {})
     return (
         integer(get(fees, "base_fee_lamports", 5000)) +
@@ -157,6 +168,7 @@ def fee_of(state):
 
 
 def ingest(state, batch, slot):
+    """Fold one batch of events (at this slot) into the per-mint tapes."""
     touched = {}
 
     for event in get(batch, "events", []) or []:
@@ -232,6 +244,7 @@ def ingest(state, batch, slot):
 
 
 def calculate_metrics(tape, slot):
+    """Windowed flow metrics for one mint as of the current slot."""
     if not tape or not tape["trades"]:
         return None
 
@@ -344,6 +357,7 @@ def equity_value(state, tx_fee):
 
 
 def target_count(slot):
+    """Guardrail pacing: how many probe coins should be done by this slot."""
     if FIRST_SLOT is None:
         return 2
 
@@ -352,8 +366,6 @@ def target_count(slot):
         GUARDRAIL_TARGET,
         2 + elapsed * 20 // PACING_SLOTS
     )
-
-
 
 
 def projected_probes():
@@ -388,6 +400,7 @@ def prune(slot):
 
 
 def reconcile(state, batch, slot):
+    """Match pending orders against the positions reported in this batch."""
     positions = get(state, "positions", {})
     curves = get(state, "curves", {})
 
@@ -502,6 +515,7 @@ def eligible(state, mint, key, slot):
 
 
 def make_candidate(state, mint, key, slot, allow_probe):
+    """Score one mint for this slot; probe tier first, then alpha tier."""
     curve = eligible(state, mint, key, slot)
     tape = TAPES.get(key)
 
@@ -602,8 +616,8 @@ def make_candidate(state, mint, key, slot, allow_probe):
     return (score, mint, key, "alpha", quote)
 
 
-
 def on_batch(state, batch):
+    """One batch in, orders out: exits first, then fresh entries."""
     global FIRST_SLOT, EQUITY_PEAK
     global PROBE_ATTEMPTS, ALPHA_ATTEMPTS
 
@@ -633,7 +647,7 @@ def on_batch(state, batch):
     defensive = drawdown >= DEFENSIVE_DD
     orders = []
 
-    # 1. Exit positions
+    # 1. Exit positions: sell orders for holdings that hit their rules.
     for mint in sorted(positions.keys(), key=mint_key):
         if len(orders) >= MAX_ORDERS:
             break
@@ -722,7 +736,7 @@ def on_batch(state, batch):
     if emergency or len(orders) >= MAX_ORDERS:
         return orders
 
-    # 2. Position and guardrail budget
+    # 2. Position and guardrail budget for new buy orders this slot.
     open_count = sum(
         1 for position in positions.values()
         if position_amount(position) > 0
@@ -763,7 +777,7 @@ def on_batch(state, batch):
         and PROBE_ATTEMPTS < MAX_PROBE_ATTEMPTS
     )
 
-    # 3. Free capital
+    # 3. Free capital left for buy orders after pending intents + buffer.
     if callable(get(state, "free_cash_lamports")):
         available = integer(state.free_cash_lamports())
     else:
@@ -797,7 +811,7 @@ def on_batch(state, batch):
     alpha_candidates.sort(key=sort_key)
     candidates = probe_candidates + alpha_candidates
 
-    # 5. Execute selected entries
+    # 5. Execute selected entries as buy orders, best score first.
     for score, mint, key, mode, quote in candidates:
         if free_positions <= 0 or len(orders) >= MAX_ORDERS:
             break
