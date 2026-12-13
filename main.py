@@ -4,7 +4,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bot
 
-# QUIET EDGE 13 - QE9 BASE, TIGHTER PROBE RISK
+# QUIET EDGE 14 - QE9 BASE, PATIENT FLOW EXIT
 SOL = 1_000_000_000
 MAX_POSITIONS = 5
 MAX_ORDERS = 16
@@ -65,11 +65,11 @@ FLOW_EXIT_AGE = 300
 FLOW_EXIT_RATIO = 0.25
 
 # Probe exits: longer recovery window
-PROBE_STOP = -0.055
+PROBE_STOP = -0.07
 PROBE_TARGET = 0.09
 PROBE_MAX_HOLD = 2400
 PROBE_FLOW_AGE = 450
-PROBE_FLOW_RATIO = 0.3
+PROBE_FLOW_RATIO = 0.22
 PROBE_TRAIL_START = 0.05
 PROBE_TRAIL_GIVEBACK = 0.03
 
