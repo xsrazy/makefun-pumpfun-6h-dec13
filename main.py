@@ -4,15 +4,15 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bot
 
-# QUIET EDGE 7 - CONFIRMED MOMENTUM
+# QUIET EDGE 8 - GUARDRAIL TICKETS + ALPHA FIRST
 SOL = 1_000_000_000
 MAX_POSITIONS = 5
 MAX_ORDERS = 16
 
 # Sizing
-ALPHA_SIZE = 80_000_000
-ALPHA_MAX = 100_000_000
-PROBE_SIZE = 12_500_000
+ALPHA_SIZE = 120_000_000
+ALPHA_MAX = 150_000_000
+PROBE_SIZE = 11_000_000
 PROBE_MIN = 11_000_000
 RESERVE_BPS = 90
 CASH_BUFFER = 100_000_000
@@ -26,32 +26,31 @@ TX_FALLBACK = 105_000
 
 # Alpha filters
 WINDOW = 600
-MIN_AGE = 300
-MIN_RESERVE = 2_000_000_000
+ALPHA_MIN_AGE = 300
+ALPHA_MIN_RESERVE = 2_500_000_000
 MAX_STALE = 1800
-MIN_TRADES = 10
-MIN_BUYERS = 6
-MIN_NET_SOL = 800_000_000
-MIN_BUY_RATIO = 0.75
-MIN_RECENT_RATIO = 0.6
-MAX_DOMINANCE = 0.3
-MAX_CREATOR_SHARE = 0.15
-MIN_MOMENTUM = 0.02
-MAX_MOMENTUM = 0.12
-ALPHA_CONFIRM = 0.003
+ALPHA_MIN_TRADES = 12
+ALPHA_MIN_BUYERS = 8
+ALPHA_MIN_NET = 1_000_000_000
+ALPHA_MIN_RATIO = 0.75
+ALPHA_MIN_RECENT = 0.65
+ALPHA_MAX_DOMINANCE = 0.3
+ALPHA_MAX_CREATOR = 0.15
+ALPHA_MIN_MOMENTUM = 0.02
+ALPHA_MAX_MOMENTUM = 0.12
+ALPHA_MIN_CONFIRM = 0.005
 
-# Probe filters: normal tier
-PROBE_MIN_AGE = 120
-PROBE_MIN_RESERVE = 1_000_000_000
-PROBE_MIN_TRADES = 6
+# Probe filters: contrarian flush and rebound: normal tier
+PROBE_MIN_AGE = 180
+PROBE_MIN_RESERVE = 800_000_000
+PROBE_MIN_TRADES = 8
 PROBE_MIN_BUYERS = 4
-PROBE_MIN_RATIO = 0.65
-PROBE_MAX_DOMINANCE = 0.4
-PROBE_MIN_NET = 120_000_000
-PROBE_MIN_MOMENTUM = 0.01
-PROBE_MAX_MOMENTUM = 0.08
-PROBE_CONFIRM = 0.002
-PROBE_LATE_MIN = 0.00
+PROBE_MIN_RATIO = 0.45
+PROBE_MAX_DOMINANCE = 0.5
+PROBE_MIN_NET = -100_000_000
+PROBE_MIN_FLUSH = 0.06
+PROBE_MIN_BOUNCE = 0.015
+PROBE_MAX_BOUNCE = 0.08
 
 
 # Alpha exits
@@ -63,20 +62,18 @@ MAX_HOLD = 2400
 FLOW_EXIT_AGE = 300
 FLOW_EXIT_RATIO = 0.25
 
-# Probe exits: asymmetric with trailing
-PROBE_STOP = -0.06
-PROBE_TARGET = 0.1
-PROBE_MAX_HOLD = 1500
-PROBE_FLOW_AGE = 600
-PROBE_FLOW_RATIO = 0.25
-PROBE_TRAIL_START = 0.06
-PROBE_TRAIL_GIVEBACK = 0.035
+# Probe exits: fast ticket recycling
+PROBE_STOP = -0.05
+PROBE_TARGET = 0.06
+PROBE_MAX_HOLD = 600
+PROBE_TRAIL_START = 0.04
+PROBE_TRAIL_GIVEBACK = 0.025
 
 # Participation
 GUARDRAIL_TARGET = 20
 PACING_SLOTS = 13_500
-MAX_PROBES_OPEN = 2
-MAX_PROBE_ATTEMPTS = 30
+MAX_PROBES_OPEN = 1
+MAX_PROBE_ATTEMPTS = 23
 MAX_ALPHA_ENTRIES = 3
 MAX_ATTEMPTS_PER_COIN = 1
 
@@ -239,7 +236,7 @@ def calculate_metrics(tape, slot):
     creator_volume = 0
     recent_buy = recent_sell = 0
     late_buy = late_sell = 0
-    first_price = last_price = 0
+    first_price = last_price = trough = 0
     late_first = late_last = 0
     count = dominant = late_count = 0
     last_buy_slot = 0
@@ -251,6 +248,8 @@ def calculate_metrics(tape, slot):
 
         if first_price == 0:
             first_price = price
+            trough = price
+        trough = min(trough, price)
         last_price = price
         count += 1
         recent = s >= slot - WINDOW // 3
@@ -306,7 +305,8 @@ def calculate_metrics(tape, slot):
         "confirm_momentum": min(momentum, late_momentum),
         "late_ratio": late_buy / late_total if late_total else 0,
         "late_count": late_count,
-        "last_buy_slot": last_buy_slot,
+        "flush": 1 - trough / first_price if first_price else 0,
+        "bounce": last_price / trough - 1 if trough else 0,
     }
 
 
@@ -524,9 +524,8 @@ def make_candidate(state, mint, key, slot, allow_probe):
             and m["ratio"] >= PROBE_MIN_RATIO
             and m["net"] >= PROBE_MIN_NET
             and m["dominance"] <= PROBE_MAX_DOMINANCE
-            and PROBE_MIN_MOMENTUM <= momentum <= PROBE_MAX_MOMENTUM
-            and m["confirm_momentum"] >= PROBE_CONFIRM
-            and m["late_momentum"] >= PROBE_LATE_MIN
+            and m["flush"] >= PROBE_MIN_FLUSH
+            and PROBE_MIN_BOUNCE <= m["bounce"] <= PROBE_MAX_BOUNCE
         )
         if probe:
             cap = reserve * RESERVE_BPS // 10_000
@@ -551,17 +550,17 @@ def make_candidate(state, mint, key, slot, allow_probe):
 
     alpha = (
         ALPHA_ATTEMPTS < MAX_ALPHA_ENTRIES
-        and age >= MIN_AGE
-        and reserve >= MIN_RESERVE
-        and m["count"] >= MIN_TRADES
-        and m["buyers"] >= MIN_BUYERS
-        and m["net"] >= MIN_NET_SOL
-        and m["ratio"] >= MIN_BUY_RATIO
-        and m["recent"] >= MIN_RECENT_RATIO
-        and m["dominance"] <= MAX_DOMINANCE
-        and m["creator"] <= MAX_CREATOR_SHARE
-        and MIN_MOMENTUM <= momentum <= MAX_MOMENTUM
-        and m["confirm_momentum"] >= ALPHA_CONFIRM
+        and age >= ALPHA_MIN_AGE
+        and reserve >= ALPHA_MIN_RESERVE
+        and m["count"] >= ALPHA_MIN_TRADES
+        and m["buyers"] >= ALPHA_MIN_BUYERS
+        and m["net"] >= ALPHA_MIN_NET
+        and m["ratio"] >= ALPHA_MIN_RATIO
+        and m["recent"] >= ALPHA_MIN_RECENT
+        and m["dominance"] <= ALPHA_MAX_DOMINANCE
+        and m["creator"] <= ALPHA_MAX_CREATOR
+        and ALPHA_MIN_MOMENTUM <= momentum <= ALPHA_MAX_MOMENTUM
+        and m["confirm_momentum"] >= ALPHA_MIN_CONFIRM
     )
 
     if not alpha:
@@ -585,7 +584,7 @@ def make_candidate(state, mint, key, slot, allow_probe):
             integer(state.max_buy_lamports(mint))
         )
 
-    if quote < 40_000_000:
+    if quote < 60_000_000:
         return None
 
     score = (
@@ -793,7 +792,7 @@ def on_batch(state, batch):
     sort_key = lambda item: (-item[0], mint_key(item[1]))
     probe_candidates.sort(key=sort_key)
     alpha_candidates.sort(key=sort_key)
-    candidates = probe_candidates + alpha_candidates
+    candidates = alpha_candidates + probe_candidates
 
     # 5. Execute selected entries
     for score, mint, key, mode, quote in candidates:
