@@ -4,7 +4,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bot
 
-# QUIET EDGE 6 - SELECTIVE 24
+# QUIET EDGE 7 - CONFIRMED MOMENTUM
 SOL = 1_000_000_000
 MAX_POSITIONS = 5
 MAX_ORDERS = 16
@@ -37,29 +37,22 @@ MIN_RECENT_RATIO = 0.6
 MAX_DOMINANCE = 0.3
 MAX_CREATOR_SHARE = 0.15
 MIN_MOMENTUM = 0.02
-MAX_MOMENTUM = 0.15
+MAX_MOMENTUM = 0.12
+ALPHA_CONFIRM = 0.003
 
 # Probe filters: normal tier
 PROBE_MIN_AGE = 120
 PROBE_MIN_RESERVE = 1_000_000_000
-PROBE_MIN_TRADES = 5
-PROBE_MIN_BUYERS = 3
-PROBE_MIN_RATIO = 0.62
+PROBE_MIN_TRADES = 6
+PROBE_MIN_BUYERS = 4
+PROBE_MIN_RATIO = 0.65
 PROBE_MAX_DOMINANCE = 0.4
-PROBE_MIN_NET = 150_000_000
-PROBE_MIN_MOMENTUM = 0.00
-PROBE_MAX_MOMENTUM = 0.12
+PROBE_MIN_NET = 120_000_000
+PROBE_MIN_MOMENTUM = 0.01
+PROBE_MAX_MOMENTUM = 0.08
+PROBE_CONFIRM = 0.002
+PROBE_LATE_MIN = 0.00
 
-# Probe fallback tier: late and only when behind pace
-FALLBACK_START_SLOTS = 18_000
-FALLBACK_MIN_RESERVE = 800_000_000
-FALLBACK_MIN_TRADES = 4
-FALLBACK_MIN_BUYERS = 3
-FALLBACK_MIN_RATIO = 0.55
-FALLBACK_MAX_DOMINANCE = 0.5
-FALLBACK_MIN_NET = 50_000_000
-FALLBACK_MIN_MOMENTUM = -0.02
-FALLBACK_MAX_MOMENTUM = 0.12
 
 # Alpha exits
 STOP_LOSS = -0.15
@@ -70,18 +63,20 @@ MAX_HOLD = 2400
 FLOW_EXIT_AGE = 300
 FLOW_EXIT_RATIO = 0.25
 
-# Probe exits: faster loss control
-PROBE_STOP = -0.08
-PROBE_TARGET = 0.08
-PROBE_MAX_HOLD = 720
-PROBE_FLOW_AGE = 180
-PROBE_FLOW_RATIO = 0.35
+# Probe exits: asymmetric with trailing
+PROBE_STOP = -0.06
+PROBE_TARGET = 0.1
+PROBE_MAX_HOLD = 1500
+PROBE_FLOW_AGE = 600
+PROBE_FLOW_RATIO = 0.25
+PROBE_TRAIL_START = 0.06
+PROBE_TRAIL_GIVEBACK = 0.035
 
 # Participation
 GUARDRAIL_TARGET = 20
 PACING_SLOTS = 13_500
 MAX_PROBES_OPEN = 2
-MAX_PROBE_ATTEMPTS = 28
+MAX_PROBE_ATTEMPTS = 30
 MAX_ALPHA_ENTRIES = 3
 MAX_ATTEMPTS_PER_COIN = 1
 
@@ -243,8 +238,11 @@ def calculate_metrics(tape, slot):
     buy_volume = sell_volume = 0
     creator_volume = 0
     recent_buy = recent_sell = 0
+    late_buy = late_sell = 0
     first_price = last_price = 0
-    count = dominant = 0
+    late_first = late_last = 0
+    count = dominant = late_count = 0
+    last_buy_slot = 0
     creator = tape["creator"]
 
     for s, buy, amount, user, price in tape["trades"]:
@@ -256,6 +254,12 @@ def calculate_metrics(tape, slot):
         last_price = price
         count += 1
         recent = s >= slot - WINDOW // 3
+        late = s >= slot - WINDOW // 2
+        if late:
+            if late_first == 0:
+                late_first = price
+            late_last = price
+            late_count += 1
 
         if buy:
             buy_volume += amount
@@ -265,19 +269,27 @@ def calculate_metrics(tape, slot):
             if creator and user == creator:
                 creator_volume += amount
 
+            last_buy_slot = s
             if recent:
                 recent_buy += amount
+            if late:
+                late_buy += amount
         else:
             sell_volume += amount
             if recent:
                 recent_sell += amount
+            if late:
+                late_sell += amount
 
     total = buy_volume + sell_volume
     recent_total = recent_buy + recent_sell
+    late_total = late_buy + late_sell
 
     if not count or not first_price or not buy_volume:
         return None
 
+    momentum = last_price / first_price - 1 if first_price else 0
+    late_momentum = late_last / late_first - 1 if late_first else 0
     return {
         "count": count,
         "buyers": len(wallets),
@@ -289,10 +301,12 @@ def calculate_metrics(tape, slot):
             recent_buy / recent_total
             if recent_total else 0
         ),
-        "momentum": (
-            last_price / first_price - 1
-            if first_price else 0
-        ),
+        "momentum": momentum,
+        "late_momentum": late_momentum,
+        "confirm_momentum": min(momentum, late_momentum),
+        "late_ratio": late_buy / late_total if late_total else 0,
+        "late_count": late_count,
+        "last_buy_slot": last_buy_slot,
     }
 
 
@@ -344,10 +358,10 @@ def target_count(slot):
 def projected_probes():
     projected = len(QUALIFIED)
     for key, holding in HOLDINGS.items():
-        if holding["mode"] in ("probe", "fallback") and holding["cost"] >= PROBE_MIN and key not in QUALIFIED:
+        if holding["mode"] == "probe" and holding["cost"] >= PROBE_MIN and key not in QUALIFIED:
             projected += 1
     for key, intent in PENDING.items():
-        if intent["side"] == "buy" and intent["mode"] in ("probe", "fallback") and intent["quote"] >= PROBE_MIN and key not in QUALIFIED:
+        if intent["side"] == "buy" and intent["mode"] == "probe" and intent["quote"] >= PROBE_MIN and key not in QUALIFIED:
             projected += 1
     return projected
 
@@ -406,7 +420,7 @@ def reconcile(state, batch, slot):
 
                     if (
                         holding
-                        and holding["mode"] in ("probe", "fallback")
+                        and holding["mode"] == "probe"
                         and holding["cost"] >= PROBE_MIN
                     ):
                         QUALIFIED.add(key)
@@ -477,7 +491,7 @@ def eligible(state, mint, key, slot):
     if slot - reserves_slot(curve) > MAX_STALE:
         return None
 
-    if reserve_of(curve) < FALLBACK_MIN_RESERVE:
+    if reserve_of(curve) < PROBE_MIN_RESERVE:
         return None
 
     if integer(get(curve, "real_token_reserves", 0)) <= 0:
@@ -486,7 +500,7 @@ def eligible(state, mint, key, slot):
     return curve
 
 
-def make_candidate(state, mint, key, slot, allow_probe, allow_fallback):
+def make_candidate(state, mint, key, slot, allow_probe):
     curve = eligible(state, mint, key, slot)
     tape = TAPES.get(key)
 
@@ -511,19 +525,10 @@ def make_candidate(state, mint, key, slot, allow_probe, allow_fallback):
             and m["net"] >= PROBE_MIN_NET
             and m["dominance"] <= PROBE_MAX_DOMINANCE
             and PROBE_MIN_MOMENTUM <= momentum <= PROBE_MAX_MOMENTUM
+            and m["confirm_momentum"] >= PROBE_CONFIRM
+            and m["late_momentum"] >= PROBE_LATE_MIN
         )
-        fallback = (
-            allow_fallback
-            and reserve >= FALLBACK_MIN_RESERVE
-            and m["count"] >= FALLBACK_MIN_TRADES
-            and m["buyers"] >= FALLBACK_MIN_BUYERS
-            and m["ratio"] >= FALLBACK_MIN_RATIO
-            and m["net"] >= FALLBACK_MIN_NET
-            and m["dominance"] <= FALLBACK_MAX_DOMINANCE
-            and FALLBACK_MIN_MOMENTUM <= momentum <= FALLBACK_MAX_MOMENTUM
-        )
-        if probe or fallback:
-            mode = "probe" if probe else "fallback"
+        if probe:
             cap = reserve * RESERVE_BPS // 10_000
 
             if callable(get(state, "max_buy_lamports")):
@@ -542,7 +547,7 @@ def make_candidate(state, mint, key, slot, allow_probe, allow_fallback):
                     - m["dominance"] * 2
                     - abs(momentum - 0.025) * 2
                 )
-                return (score, mint, key, mode, quote)
+                return (score, mint, key, "probe", quote)
 
     alpha = (
         ALPHA_ATTEMPTS < MAX_ALPHA_ENTRIES
@@ -556,6 +561,7 @@ def make_candidate(state, mint, key, slot, allow_probe, allow_fallback):
         and m["dominance"] <= MAX_DOMINANCE
         and m["creator"] <= MAX_CREATOR_SHARE
         and MIN_MOMENTUM <= momentum <= MAX_MOMENTUM
+        and m["confirm_momentum"] >= ALPHA_CONFIRM
     )
 
     if not alpha:
@@ -659,7 +665,7 @@ def on_batch(state, batch):
         mode = holding["mode"]
         exit_now = emergency
 
-        if mode in ("probe", "fallback"):
+        if mode == "probe":
             exit_now = exit_now or (
                 net_return <= PROBE_STOP
                 or net_return >= PROBE_TARGET
@@ -739,27 +745,20 @@ def on_batch(state, batch):
 
     active_probes = sum(
         1 for holding in HOLDINGS.values()
-        if holding["mode"] in ("probe", "fallback")
+        if holding["mode"] == "probe"
     )
     active_probes += sum(
         1 for intent in PENDING.values()
-        if intent["side"] == "buy" and intent["mode"] in ("probe", "fallback")
+        if intent["side"] == "buy" and intent["mode"] == "probe"
     )
 
     projected = projected_probes()
     target = target_count(slot)
-    elapsed = slot - FIRST_SLOT
-    behind_schedule = projected < target
 
     allow_probe = (
         projected < GUARDRAIL_TARGET
         and active_probes < MAX_PROBES_OPEN
         and PROBE_ATTEMPTS < MAX_PROBE_ATTEMPTS
-    )
-    allow_fallback = (
-        allow_probe
-        and behind_schedule
-        and elapsed >= FALLBACK_START_SLOTS
     )
 
     # 3. Free capital
@@ -778,30 +777,23 @@ def on_batch(state, batch):
         return orders
 
     probe_candidates = []
-    fallback_candidates = []
     alpha_candidates = []
     for key in sorted(TAPES.keys()):
         mint = MINTS.get(key)
         if mint is None:
             continue
-        candidate = make_candidate(state, mint, key, slot, allow_probe, allow_fallback)
+        candidate = make_candidate(state, mint, key, slot, allow_probe)
         if candidate is None:
             continue
         mode = candidate[3]
         if mode == "probe":
             probe_candidates.append(candidate)
-        elif mode == "fallback":
-            fallback_candidates.append(candidate)
         elif not defensive:
             alpha_candidates.append(candidate)
     sort_key = lambda item: (-item[0], mint_key(item[1]))
     probe_candidates.sort(key=sort_key)
-    fallback_candidates.sort(key=sort_key)
     alpha_candidates.sort(key=sort_key)
-    if behind_schedule:
-        candidates = probe_candidates + fallback_candidates + alpha_candidates
-    else:
-        candidates = probe_candidates + alpha_candidates + fallback_candidates
+    candidates = probe_candidates + alpha_candidates
 
     # 5. Execute selected entries
     for score, mint, key, mode, quote in candidates:
@@ -811,7 +803,7 @@ def on_batch(state, batch):
         if key in PENDING or key in HOLDINGS:
             continue
 
-        if mode in ("probe", "fallback"):
+        if mode == "probe":
             if (
                 not allow_probe
                 or projected >= GUARDRAIL_TARGET
@@ -835,7 +827,7 @@ def on_batch(state, batch):
 
         quote = min(quote, cap)
 
-        if mode in ("probe", "fallback") and quote < PROBE_MIN:
+        if mode == "probe" and quote < PROBE_MIN:
             continue
 
         if mode == "alpha" and quote < 40_000_000:
@@ -849,7 +841,7 @@ def on_batch(state, batch):
             "mint": mint,
             "quote_lamports": quote,
             "max_slippage_bps": (
-                PROBE_SLIPPAGE if mode in ("probe", "fallback")
+                PROBE_SLIPPAGE if mode == "probe"
                 else BUY_SLIPPAGE
             ),
         })
@@ -865,7 +857,7 @@ def on_batch(state, batch):
 
         ATTEMPTS[key] = ATTEMPTS.get(key, 0) + 1
 
-        if mode in ("probe", "fallback"):
+        if mode == "probe":
             PROBE_ATTEMPTS += 1
             active_probes += 1
             projected += 1
