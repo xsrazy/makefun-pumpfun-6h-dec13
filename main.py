@@ -4,13 +4,13 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bot
 
-# QUIET EDGE 18 - SELECTIVE ALPHA, GUARDRAIL INTACT
+# QUIET EDGE 19 - SELECTIVE ALPHA SCALE-UP
 SOL = 1_000_000_000
 MAX_POSITIONS = 5
 MAX_ORDERS = 16
 
 # Sizing
-ALPHA_SIZE = 140_000_000
+ALPHA_SIZE = 180_000_000
 ALPHA_MAX = 180_000_000
 PROBE_SIZE = 12_000_000
 PROBE_MIN = 10_000_000
